@@ -122,3 +122,19 @@ module "identity" {
   data_bucket_arn   = aws_s3_bucket.data_lake.arn
   processing_prefix = var.processing_prefix
 }
+
+# -----------------------------------------------------------------------------
+# Ingesta en tiempo real: Kinesis Data Stream + Firehose hacia el data lake
+# (capa Bronze en el prefijo ingesta/)
+# -----------------------------------------------------------------------------
+
+module "kinesis" {
+  source = "../../modules/kinesis"
+
+  name_prefix     = local.name_prefix
+  data_bucket_arn = aws_s3_bucket.data_lake.arn
+
+  shard_count                      = var.kinesis_shard_count
+  firehose_buffer_size_mb          = var.firehose_buffer_size_mb
+  firehose_buffer_interval_seconds = var.firehose_buffer_interval_seconds
+}

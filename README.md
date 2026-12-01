@@ -1,6 +1,83 @@
 # terraform-data-platform
 
-Pre-entrega 1: infraestructura base con entorno de desarrollo e IAM core. Terraform modularizado, desplegado **100 % en LocalStack** (nunca AWS real: siempre `tflocal` y `aws --endpoint-url=http://localhost:4566`).
+Plataforma de datos en streaming con Terraform modularizado, desplegada **100 % en LocalStack** (nunca AWS real: siempre `tflocal` y `aws --endpoint-url=http://localhost:4566`).
+
+- **Pre-entrega 2** (esta rama, `feature/ingesta-kinesis`): ingesta real-time con Kinesis Data Streams + Firehose. Ver [abajo](#pre-entrega-2-ingesta-real-time).
+- **Pre-entrega 1:** infraestructura base (red, IAM, backend remoto). Ver [checklist](#checklist-de-la-consigna).
+
+## Pre-entrega 2: ingesta real-time
+
+```
+scripts/producer.py --put_records--> Kinesis Data Stream dataplat-dev-events (PROVISIONED, 2 shards, KMS)
+                                              |  alarmas: Read/WriteProvisionedThroughputExceeded
+                                              v
+                                  Firehose dataplat-dev-ingesta-s3 (buffer 5 MB / 60 s)
+                                              v
+                    S3 dataplat-dev-lake-<account_id>/ingesta/year=.../month=.../day=.../hour=.../
+```
+
+| Requisito | Dónde está | Evidencia |
+|---|---|---|
+| Carpeta `modules/kinesis` | [modules/kinesis](modules/kinesis/) | — |
+| `aws_kinesis_stream` con nombre dinámico (`<proyecto>-<entorno>-events`) | [modules/kinesis/main.tf](modules/kinesis/main.tf) | [describe-stream-summary](docs/ingesta-kinesis.md#stream-provisioned-2-shards-cifrado-kms) |
+| Modo **PROVISIONED** con **2 shards** (2 MB/s ÷ 1 MB/s por shard) | [modules/kinesis/main.tf](modules/kinesis/main.tf), [variables](environments/dev/variables.tf) | [diseño de shards](docs/ingesta-kinesis.md#diseño-de-shards) |
+| Stream con `encryption_type = "KMS"` (clave KMS propia con rotación) | [modules/kinesis/main.tf](modules/kinesis/main.tf) | [describe-stream-summary](docs/ingesta-kinesis.md#stream-provisioned-2-shards-cifrado-kms) |
+| `aws_kinesis_firehose_delivery_stream`: source = el stream, destino S3 del data lake | [modules/kinesis/main.tf](modules/kinesis/main.tf), [environments/dev/main.tf](environments/dev/main.tf) | [describe-delivery-stream](docs/ingesta-kinesis.md#firehose-origen-el-stream-destino-s3-buffer-5-mb--60-s) |
+| Buffer de desarrollo: **size = 5 MB, interval = 60 s** | [modules/kinesis/variables.tf](modules/kinesis/variables.tf) | [describe-delivery-stream](docs/ingesta-kinesis.md#firehose-origen-el-stream-destino-s3-buffer-5-mb--60-s) |
+| Prefijo dinámico `ingesta/year=!{timestamp:yyyy}/...` | [modules/kinesis/main.tf](modules/kinesis/main.tf) | [s3 ls](#3-archivos-generados-por-firehose) |
+| `aws_iam_role` de Firehose: leer el stream, escribir en el bucket, logs en CloudWatch (sin `"*"`) | [modules/kinesis/main.tf](modules/kinesis/main.tf) | [policy desplegada](docs/ingesta-kinesis.md#rol-de-firehose-mínimo-privilegio) |
+| Alarmas de CloudWatch `ReadProvisionedThroughputExceeded` y `WriteProvisionedThroughputExceeded` | [modules/kinesis/main.tf](modules/kinesis/main.tf) | [describe-alarms](docs/ingesta-kinesis.md#alarmas-de-throttling) |
+| Productor Python (Boto3) con `endpoint_url` local, 100 registros con `put_records`, PartitionKey variable | [scripts/producer.py](scripts/producer.py) | [tabla por ShardId](#2-distribución-por-shardid-productor-python) |
+| Validación: `tflocal validate`, `tflint`, `plan` (28 to add) y `apply` | — | [plan y apply](docs/ingesta-kinesis.md#recursos-nuevos-del-plan) |
+
+### Cómo probarlo
+
+Con LocalStack arriba y el backend creado (pasos 1 a 3 de la [puesta en marcha](#puesta-en-marcha)):
+
+```bash
+cd environments/dev && tflocal init && tflocal apply && cd ../..
+pip install boto3
+python scripts/producer.py --stream dataplat-dev-events --records 100
+aws --endpoint-url=http://localhost:4566 s3 ls s3://dataplat-dev-lake-000000000000/ingesta/ --recursive
+```
+
+### 1. Evento de prueba con AWS CLI
+
+```bash
+aws --endpoint-url=http://localhost:4566 kinesis put-record --stream-name dataplat-dev-events \
+  --partition-key user-test-001 --cli-binary-format raw-in-base64-out \
+  --data '{"event_id":"test-001","user_id":"user-test-001","event_type":"page_view"}'
+```
+
+```json
+{
+    "ShardId": "shardId-000000000000",
+    "SequenceNumber": "49680738035735724741294798958633047247955018237062676482",
+    "EncryptionType": "KMS"
+}
+```
+
+### 2. Distribución por ShardId (productor Python)
+
+`python scripts/producer.py --stream dataplat-dev-events --records 100`. La PartitionKey es un `user_id` aleatorio (uuid4): alta cardinalidad, sin hot shards. Una clave constante mandaría los 100 registros a un solo shard.
+
+| ShardId | Registros | % |
+|---|---|---|
+| shardId-000000000000 | 52 | 52 % |
+| shardId-000000000001 | 48 | 48 % |
+| **Total** | **100** | 100 % |
+
+### 3. Archivos generados por Firehose
+
+`aws --endpoint-url=http://localhost:4566 s3 ls s3://dataplat-dev-lake-000000000000/ingesta/ --recursive`: el primer archivo tiene el evento de prueba y los otros dos los 100 registros del productor (52 + 48 líneas JSON).
+
+```text
+2026-12-01 10:07:02         74 ingesta/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/hour=!{timestamp:HH}/2026/12/01/13/dataplat-dev-ingesta-s3-2026-12-01-13-07-02-ca2cb9df-1947-4081-9484-1f90855ace69
+2026-12-01 10:07:03       9244 ingesta/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/hour=!{timestamp:HH}/2026/12/01/13/dataplat-dev-ingesta-s3-2026-12-01-13-07-03-faf76d16-cdcf-454b-aa38-38c722f01ecb
+2026-12-01 10:07:04       8542 ingesta/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/hour=!{timestamp:HH}/2026/12/01/13/dataplat-dev-ingesta-s3-2026-12-01-13-07-04-6b6f521e-cd64-419b-895f-dc7647601fff
+```
+
+> **LocalStack** no reemplaza las expresiones `!{timestamp:...}` (las deja literales y agrega su fecha) y entrega sin esperar el buffer. En AWS real el archivo queda en `ingesta/year=2026/month=12/day=01/hour=13/`. Detalle y demás evidencias: [docs/ingesta-kinesis.md](docs/ingesta-kinesis.md).
 
 ## Checklist de la consigna
 
@@ -23,7 +100,7 @@ Pre-entrega 1: infraestructura base con entorno de desarrollo e IAM core. Terraf
 | Repo limpio: sin `.terraform/`, `*.tfstate*`, `checkpoints/` ni secretos | [.gitignore](.gitignore) | `git ls-files` no los lista |
 | Módulo de red reutilizable para prod | [modules/network](modules/network/) | Ver [Reutilizar para prod](#reutilizar-para-prod) |
 
-## Qué se crea (18 recursos)
+## Qué se crea en la Pre-entrega 1 (18 recursos)
 
 ```
 VPC 10.10.0.0/16  (sin Internet Gateway, sin NAT, sin rutas a 0.0.0.0/0)
@@ -71,7 +148,7 @@ cd environments/dev
 tflocal init        # usa el backend S3 + DynamoDB de LocalStack
 tflocal validate
 tflint --recursive --chdir ../..   # opcional
-tflocal plan        # 18 to add
+tflocal plan        # 28 to add (18 de la Pre-entrega 1 + 10 de Kinesis)
 tflocal apply       # confirmar con "yes"; muestra los outputs
 ```
 
@@ -93,13 +170,15 @@ tflocal output                                                                  
 ```
 ├── docker-compose.yml            LocalStack + Postgres + Flink (provisto por la consigna)
 ├── scripts/bootstrap-backend.sh  Crea bucket del state y tabla de lock (AWS CLI)
+├── scripts/producer.py           Productor simulado: 100 eventos a Kinesis con put_records
 ├── modules/
 │   ├── network/                  VPC, subredes privadas, rutas, S3 Gateway Endpoint
-│   └── identity/                 Rol de procesamiento y rol de auditoría
+│   ├── identity/                 Rol de procesamiento y rol de auditoría
+│   └── kinesis/                  Stream (KMS), Firehose a S3, rol de Firehose y alarmas
 ├── environments/dev/             Root module: backend.tf, provider.tf, main.tf,
 │                                 variables.tf, outputs.tf, terraform.tfvars
 ├── PLAN_OUTPUT.md                Salida real de plan, apply y describe-vpc-endpoints
-└── docs/                         verificaciones.md (evidencias) y diseno.md (decisiones)
+└── docs/                         ingesta-kinesis.md y verificaciones.md (evidencias), diseno.md
 ```
 
 Cada módulo tiene `versions.tf`, `variables.tf` (todas con `type`, `description` y validaciones), `main.tf` y `outputs.tf`. Los recursos se conectan solo por outputs y data sources: no hay IDs ni ARNs escritos a mano.
