@@ -78,3 +78,21 @@ variable "processing_prefix" {
   type        = string
   default     = "processed/"
 }
+
+variable "kinesis_shard_count" {
+  description = "Shards del stream de ingesta (modo PROVISIONED). Throughput esperado de 2 MB/s / 1 MB/s por shard = 2 shards."
+  type        = number
+  default     = 2
+}
+
+variable "firehose_buffer_size_mb" {
+  description = "Buffer de Firehose en MB. En dev es chico para ver archivos en S3 rápido."
+  type        = number
+  default     = 5
+}
+
+variable "firehose_buffer_interval_seconds" {
+  description = "Intervalo del buffer de Firehose en segundos. En dev, 60 para feedback rápido."
+  type        = number
+  default     = 60
+}

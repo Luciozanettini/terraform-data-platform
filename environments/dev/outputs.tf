@@ -28,6 +28,26 @@ output "data_lake_bucket_name" {
   value       = aws_s3_bucket.data_lake.bucket
 }
 
+output "kinesis_stream_name" {
+  description = "Nombre del Kinesis Data Stream de ingesta (lo usa scripts/producer.py)."
+  value       = module.kinesis.stream_name
+}
+
+output "kinesis_stream_arn" {
+  description = "ARN del Kinesis Data Stream de ingesta."
+  value       = module.kinesis.stream_arn
+}
+
+output "firehose_name" {
+  description = "Nombre del delivery stream de Firehose que entrega en el data lake."
+  value       = module.kinesis.firehose_name
+}
+
+output "kinesis_alarm_names" {
+  description = "Alarmas de CloudWatch de throttling de lectura y escritura del stream."
+  value       = module.kinesis.alarm_names
+}
+
 output "data_lake_bucket_arn" {
   description = "ARN del bucket del data lake, para referenciarlo en políticas sin hardcodearlo."
   value       = aws_s3_bucket.data_lake.arn
